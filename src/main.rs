@@ -1,5 +1,5 @@
 //! FastScreenShots: Steam-style F12 screenshots for any game, plus an optional
-//! replay buffer saved by holding F12.
+//! replay of the last seconds of play (fullscreen games only), saved by holding F12.
 //!
 //! Threads:
 //! - main: low-level keyboard hook + tray icon message loop. Must never block,
@@ -387,7 +387,7 @@ fn show_menu(hwnd: HWND) {
         let autostart = if autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Ouvrir le dossier des captures"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_POPUP, replay.0 as usize, w!("Replay (F12 maintenu)"));
+        let _ = AppendMenuW(menu, MF_POPUP, replay.0 as usize, w!("Replay en jeu (F12 maintenu)"));
         let _ = AppendMenuW(menu, MF_POPUP, codec.0 as usize, w!("Format vidéo du replay"));
         let _ = AppendMenuW(menu, MF_POPUP, sound.0 as usize, w!("Son du replay"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);

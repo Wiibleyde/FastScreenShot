@@ -65,6 +65,11 @@ pub fn record(source: &Audio, shared: &Shared) {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
     while !shared.stopped() {
+        // Sound is recorded only while a game is in the foreground.
+        if !shared.recording() {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         if session(source, shared).is_err() {
             // Unplugged or busy: try again later.
             for _ in 0..20 {
@@ -130,20 +135,24 @@ fn session(source: &Audio, shared: &Shared) -> Result<(), Box<dyn Error>> {
         shared.set_audio_type(media_type);
         client.Start()?;
 
-        let mut timeline = Timeline { start: now_hns(), encoded: 0, pending: Vec::new(), aac_frames: 0 };
-        let mut next_default_check = timeline.start + 2 * HNS;
+        // Continue right after the previous stream (closed by a pause) so the
+        // sound has no hole; a long device outage simply starts afresh.
+        let now = shared.game_time(now_hns());
+        let start = shared.audio_end().filter(|&end| (now - end).abs() < 10 * HNS).unwrap_or(now);
+        let mut timeline = Timeline { start, encoded: 0, pending: Vec::new(), aac_frames: 0 };
+        let mut next_default_check = now_hns() + 2 * HNS;
         let result = loop {
             thread::sleep(Duration::from_millis(40));
-            if shared.stopped() {
+            if shared.stopped() || !shared.recording() {
                 break Ok(());
             }
-            if let Err(e) = drain(&capture, &mut timeline) {
+            if let Err(e) = drain(&capture, shared, &mut timeline) {
                 break Err(e);
             }
             // A loopback stream delivers nothing while the PC is silent: fill
             // the gap so sound stays in sync with the video.
             let now = now_hns();
-            let behind = now - HNS / 5 - timeline.end();
+            let behind = shared.game_time(now) - HNS / 5 - timeline.end();
             if behind > 0 {
                 timeline.silence(behind);
             }
@@ -175,7 +184,7 @@ fn session(source: &Audio, shared: &Shared) -> Result<(), Box<dyn Error>> {
 }
 
 /// Moves every captured packet into `timeline`, aligned on its timestamp.
-unsafe fn drain(capture: &IAudioCaptureClient, timeline: &mut Timeline) -> Result<(), Box<dyn Error>> {
+unsafe fn drain(capture: &IAudioCaptureClient, shared: &Shared, timeline: &mut Timeline) -> Result<(), Box<dyn Error>> {
     unsafe {
         while capture.GetNextPacketSize()? > 0 {
             let mut data = std::ptr::null_mut();
@@ -183,7 +192,7 @@ unsafe fn drain(capture: &IAudioCaptureClient, timeline: &mut Timeline) -> Resul
             let mut flags = 0;
             let mut qpc = 0;
             capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
-            let at = qpc as i64;
+            let at = shared.game_time(qpc as i64);
             let end = timeline.end();
             let mut skip = 0;
             if at > end + SLACK {

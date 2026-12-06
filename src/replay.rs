@@ -1,8 +1,11 @@
-//! Replay buffer: the last N seconds of the game's monitor, kept encoded in RAM.
+//! Replay buffer: the last N seconds of play on the game's monitor, kept
+//! encoded in RAM. Recording runs only while a fullscreen (or borderless
+//! fullscreen) window is in the foreground.
 //!
 //! Threads, only while the replay is enabled:
 //! - video: Desktop Duplication → GPU colour conversion (BGRA → NV12) → hardware
-//!   H.264/HEVC encoder. Pixels never reach the CPU.
+//!   H.264/HEVC encoder. Pixels never reach the CPU. Outside games it holds
+//!   no GPU object and just checks the foreground window 5 times a second.
 //! - audio (optional): WASAPI → AAC, see `audio.rs`.
 //!
 //! Both push compressed packets into rings pruned by time. Saving clones the
@@ -17,17 +20,17 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HMODULE, POINT, RECT};
+use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect};
+use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsZoomed, WS_CAPTION};
 use windows::core::Interface;
 
 use crate::capture::{self, Shot};
@@ -67,10 +70,19 @@ struct Track {
     packets: VecDeque<Packet>,
 }
 
+/// Replay timestamps run on "game time": the QPC clock minus every moment
+/// spent outside a game, so the buffer holds the last N seconds of play and
+/// the clips have no frozen stretch where the player was on the desktop.
+struct Clock {
+    paused_since: Option<i64>,
+    paused_total: i64,
+}
+
 pub struct Shared {
     stop: AtomicBool,
     /// Replay length in 100 ns units.
     window: AtomicI64,
+    clock: Mutex<Clock>,
     video: Mutex<Track>,
     audio: Mutex<Track>,
 }
@@ -78,6 +90,40 @@ pub struct Shared {
 impl Shared {
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// A fullscreen game is in the foreground: video and sound are recorded.
+    pub fn recording(&self) -> bool {
+        self.clock.lock().unwrap().paused_since.is_none()
+    }
+
+    fn pause(&self) {
+        let mut clock = self.clock.lock().unwrap();
+        if clock.paused_since.is_none() {
+            clock.paused_since = Some(now_hns());
+        }
+    }
+
+    fn resume(&self) {
+        let mut clock = self.clock.lock().unwrap();
+        if let Some(since) = clock.paused_since.take() {
+            clock.paused_total += now_hns() - since;
+        }
+    }
+
+    /// Game time of a QPC instant (100 ns) taken while recording.
+    pub fn game_time(&self, qpc: i64) -> i64 {
+        qpc - self.clock.lock().unwrap().paused_total
+    }
+
+    fn game_now(&self) -> i64 {
+        let clock = self.clock.lock().unwrap();
+        clock.paused_since.unwrap_or_else(now_hns) - clock.paused_total
+    }
+
+    /// End of the newest sound packet, where a reopened audio stream resumes.
+    pub fn audio_end(&self) -> Option<i64> {
+        self.audio.lock().unwrap().packets.back().map(|p| p.time + p.duration)
     }
 
     /// A new encoder starts with a keyframe, so its packets can follow the
@@ -119,13 +165,17 @@ impl Shared {
     pub fn push_audio(&self, packet: Packet) {
         let cutoff = packet.time - self.window.load(Ordering::Relaxed) - 2 * KEYFRAME_EVERY;
         let mut audio = self.audio.lock().unwrap();
+        // A stream reopened after a pause may overlap the previous one by a few ms.
+        if audio.packets.back().is_some_and(|last| packet.time < last.time + last.duration) {
+            return;
+        }
         audio.packets.push_back(packet);
         while audio.packets.front().is_some_and(|p| p.time < cutoff) {
             audio.packets.pop_front();
         }
     }
 
-    /// The last `window` before now, starting on a keyframe, plus the audio it spans.
+    /// The last `window` of game time, starting on a keyframe, plus the audio it spans.
     fn clip(&self) -> Option<Clip> {
         let window = self.window.load(Ordering::Relaxed);
         let video = self.video.lock().unwrap();
@@ -133,7 +183,7 @@ impl Shared {
         if video.media_type.is_empty() {
             return None;
         }
-        let end = now_hns().max(last.time + last.duration);
+        let end = self.game_now().max(last.time + last.duration);
         let cutoff = end - window;
         let start = video.packets.iter().rposition(|p| p.key && p.time <= cutoff).unwrap_or(0);
         let packets: Vec<Packet> = video.packets.range(start..).cloned().collect();
@@ -191,6 +241,7 @@ impl Recorder {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             window: AtomicI64::new(window),
+            clock: Mutex::new(Clock { paused_since: Some(now_hns()), paused_total: 0 }),
             video: Mutex::default(),
             audio: Mutex::default(),
         });
@@ -252,8 +303,15 @@ pub fn now_hns() -> i64 {
 
 enum Exit {
     Stop,
-    Switch(HMONITOR),
+    /// No game for a while, or the game is on another monitor.
+    Reopen,
 }
+
+/// How often the foreground window is checked.
+const GAME_CHECK: Duration = Duration::from_millis(100);
+/// GPU objects kept after leaving the game, so a quick alt-tab back resumes
+/// instantly; after that they are released.
+const KEEP_ALIVE: Duration = Duration::from_secs(30);
 
 fn video_thread(shared: &Shared, codec: Codec, requests: &Receiver<ShotRequest>) {
     unsafe {
@@ -262,26 +320,31 @@ fn video_thread(shared: &Shared, codec: Codec, requests: &Receiver<ShotRequest>)
         // work per frame is a few GPU commands.
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
-    let mut monitor = fullscreen_monitor().unwrap_or_else(foreground_monitor);
     let mut backoff = Duration::from_millis(250);
     while !shared.stopped() {
-        match Pipeline::new(monitor, codec) {
+        // Outside games nothing is captured and no GPU object exists.
+        let Some(monitor) = fullscreen_monitor() else {
+            idle(shared, requests, GAME_CHECK * 2);
+            continue;
+        };
+        let exit = match Pipeline::new(monitor, codec) {
             Ok(mut pipeline) => {
                 backoff = Duration::from_millis(250);
-                match pipeline.run(shared, requests) {
-                    Ok(Exit::Stop) => return,
-                    Ok(Exit::Switch(next)) => {
-                        monitor = next;
-                        continue;
-                    }
-                    // Mode change, secure desktop (UAC, lock screen), driver reset...
-                    Err(_) => {}
-                }
+                pipeline.run(shared, requests)
             }
-            // Same causes, or no hardware encoder: retry less and less often.
-            Err(_) => backoff = (backoff * 2).min(Duration::from_secs(30)),
+            // No hardware encoder, secure desktop...: retry less and less often.
+            Err(e) => {
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                Err(e)
+            }
+        };
+        shared.pause();
+        match exit {
+            Ok(Exit::Stop) => return,
+            Ok(Exit::Reopen) => {}
+            // Mode change, secure desktop (UAC, lock screen), driver reset...
+            Err(_) => idle(shared, requests, backoff),
         }
-        idle(shared, requests, backoff);
     }
 }
 
@@ -303,20 +366,9 @@ fn idle(shared: &Shared, requests: &Receiver<ShotRequest>, duration: Duration) {
     }
 }
 
-fn foreground_monitor() -> HMONITOR {
-    unsafe {
-        let window = GetForegroundWindow();
-        if window.is_invalid() {
-            MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
-        } else {
-            MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)
-        }
-    }
-}
-
-/// Monitor entirely covered by the foreground window (a fullscreen or
-/// borderless game). Alt-tabbing to a normal window elsewhere does not move
-/// the recording and lose the buffer.
+/// Monitor entirely covered by the foreground window: a game in fullscreen or
+/// borderless fullscreen. Not the desktop, nor a maximized ordinary window
+/// (which also covers the monitor when the taskbar auto-hides).
 fn fullscreen_monitor() -> Option<HMONITOR> {
     unsafe {
         let window = GetForegroundWindow();
@@ -326,6 +378,10 @@ fn fullscreen_monitor() -> Option<HMONITOR> {
         let mut class = [0u16; 16];
         let len = GetClassNameW(window, &mut class) as usize;
         if [&b"Progman"[..], b"WorkerW"].iter().any(|desktop| class[..len].iter().copied().eq(desktop.iter().map(|&b| u16::from(b)))) {
+            return None;
+        }
+        let style = GetWindowLongW(window, GWL_STYLE) as u32;
+        if IsZoomed(window).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0 {
             return None;
         }
         let mut rect = RECT::default();
@@ -462,20 +518,51 @@ impl Pipeline {
         shared.begin_video(self.size);
         let mut tick = now_hns();
         let mut last_key = i64::MIN;
-        let mut next_monitor_check = tick + HNS;
+        let mut next_game_check = tick;
+        let mut away_since: Option<Instant> = None;
         let mut unchanged_ticks = 0;
         loop {
             if shared.stopped() {
                 return Ok(Exit::Stop);
             }
+            let now = now_hns();
+            if now >= next_game_check {
+                next_game_check = now + GAME_CHECK.as_nanos() as i64 / 100;
+                match fullscreen_monitor() {
+                    Some(monitor) if monitor == self.monitor => {
+                        away_since = None;
+                        shared.resume();
+                    }
+                    Some(_) => return Ok(Exit::Reopen),
+                    None => {
+                        shared.pause();
+                        away_since.get_or_insert_with(Instant::now);
+                    }
+                }
+            }
+
+            if let Some(since) = away_since {
+                // Out of the game: record nothing, only deliver what the
+                // encoder still holds.
+                if since.elapsed() >= KEEP_ALIVE {
+                    return Ok(Exit::Reopen);
+                }
+                self.encoder.poll(shared)?;
+                match requests.recv_timeout(GAME_CHECK) {
+                    Ok(request) => self.serve(request),
+                    Err(RecvTimeoutError::Disconnected) => return Ok(Exit::Stop),
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                continue;
+            }
+
             // After a second without any change, wait inside DXGI (woken by the
             // next change) instead of polling 60 times per second.
             let quiet = unchanged_ticks >= FPS;
-            let wait = if quiet { Duration::ZERO } else { Duration::from_nanos((tick - now_hns()).max(0) as u64 * 100) };
+            let wait = if quiet { Duration::ZERO } else { Duration::from_nanos((tick - now).max(0) as u64 * 100) };
             match requests.recv_timeout(wait) {
                 Ok(request) => {
-                    let shot = if request.monitor == self.monitor.0 as isize { self.screenshot(request.rect) } else { None };
-                    let _ = request.reply.send(shot);
+                    self.serve(request);
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => return Ok(Exit::Stop),
@@ -491,22 +578,19 @@ impl Pipeline {
             // Nothing changed on screen: nothing to encode. The previous frame
             // simply lasts longer in the file (variable frame rate).
             if self.dirty && self.encoder.ready() {
-                let key = now - last_key.max(self.encoder.last_key()) >= KEYFRAME_EVERY;
-                self.encode(now, key)?;
+                let time = shared.game_time(now);
+                let key = time - last_key.max(self.encoder.last_key()) >= KEYFRAME_EVERY;
+                self.encode(time, key)?;
                 if key {
-                    last_key = now;
-                }
-            }
-
-            if now >= next_monitor_check {
-                next_monitor_check = now + HNS;
-                if let Some(monitor) = fullscreen_monitor()
-                    && monitor != self.monitor
-                {
-                    return Ok(Exit::Switch(monitor));
+                    last_key = time;
                 }
             }
         }
+    }
+
+    fn serve(&mut self, request: ShotRequest) {
+        let shot = if request.monitor == self.monitor.0 as isize { self.screenshot(request.rect) } else { None };
+        let _ = request.reply.send(shot);
     }
 
     /// Copies the newest desktop image into `latest`; false if the screen did
