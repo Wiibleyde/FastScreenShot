@@ -1,5 +1,5 @@
-//! Shutter sound and tray icon, both synthesized at runtime so the exe ships
-//! no resource files.
+//! Shutter and replay sounds and tray icon, all synthesized at runtime so the
+//! exe ships no resource files.
 
 use std::sync::LazyLock;
 
@@ -9,20 +9,50 @@ use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO, SM_CXSMICON};
 use windows::core::PCWSTR;
 
+const RATE: u32 = 22_050;
+
 /// Plays a short camera-shutter click (asynchronous, returns immediately).
 pub fn shutter() {
     static WAV: LazyLock<Vec<u8>> = LazyLock::new(shutter_wav);
+    play(&WAV);
+}
+
+/// Plays two rising beeps: the replay is being saved.
+pub fn replay() {
+    static WAV: LazyLock<Vec<u8>> = LazyLock::new(replay_wav);
+    play(&WAV);
+}
+
+fn play(wav: &[u8]) {
     unsafe {
-        let _ = PlaySoundW(PCWSTR(WAV.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        let _ = PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     }
 }
 
-/// Two decaying noise bursts (shutter open/close), 16-bit mono PCM WAV.
+/// Two decaying noise bursts (shutter open/close).
 fn shutter_wav() -> Vec<u8> {
-    const RATE: u32 = 22_050;
-    let samples = RATE * 110 / 1000;
-    let data_len = samples * 2;
+    let mut seed = 0x2545_f491u32;
+    wav(RATE * 110 / 1000, |t| {
+        let burst = |start: f32, gain: f32| if t >= start { gain * (-(t - start) / 0.007).exp() } else { 0.0 };
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = (seed >> 16) as u16 as i16 as f32;
+        noise * (burst(0.0, 0.55) + burst(0.055, 0.4))
+    })
+}
 
+/// 880 Hz then 1320 Hz, 70 ms each, with short fades against clicks.
+fn replay_wav() -> Vec<u8> {
+    wav(RATE * 160 / 1000, |t| {
+        let (start, freq) = if t < 0.08 { (0.0, 880.0) } else { (0.08, 1320.0) };
+        let local = t - start;
+        let fade = (local / 0.005).min((0.07 - local) / 0.005).clamp(0.0, 1.0);
+        (local * freq * std::f32::consts::TAU).sin() * fade * 9000.0
+    })
+}
+
+/// 16-bit mono PCM WAV of `samples` samples; `signal` gets the time in seconds.
+fn wav(samples: u32, mut signal: impl FnMut(f32) -> f32) -> Vec<u8> {
+    let data_len = samples * 2;
     let mut wav = Vec::with_capacity(44 + data_len as usize);
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&(36 + data_len).to_le_bytes());
@@ -36,15 +66,8 @@ fn shutter_wav() -> Vec<u8> {
     wav.extend_from_slice(&16u16.to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_len.to_le_bytes());
-
-    let mut seed = 0x2545_f491u32;
     for i in 0..samples {
-        let t = i as f32 / RATE as f32;
-        let burst = |start: f32, gain: f32| if t >= start { gain * (-(t - start) / 0.007).exp() } else { 0.0 };
-        let envelope = burst(0.0, 0.55) + burst(0.055, 0.4);
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let noise = (seed >> 16) as u16 as i16 as f32;
-        wav.extend_from_slice(&((noise * envelope) as i16).to_le_bytes());
+        wav.extend_from_slice(&(signal(i as f32 / RATE as f32) as i16).to_le_bytes());
     }
     wav
 }

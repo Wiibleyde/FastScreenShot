@@ -1,7 +1,7 @@
 //! Grabs pixels from a monitor with DXGI Desktop Duplication.
 //!
-//! Everything is created on demand and dropped right after the grab so the
-//! process holds no GPU resources while idle.
+//! Screenshots without a running replay create everything on demand and drop
+//! it right after the grab, so the process holds no GPU resources while idle.
 
 use std::error::Error;
 
@@ -44,37 +44,8 @@ pub fn capture(monitor: HMONITOR, rect: RECT) -> Result<Shot, Box<dyn Error>> {
         let context = context.ok_or("no D3D11 context")?;
 
         let duplication = output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?;
-
-        // Desktop-relative crop, clamped to the output.
-        let origin = desc.DesktopCoordinates;
-        let out_w = (origin.right - origin.left) as u32;
-        let out_h = (origin.bottom - origin.top) as u32;
-        let clamp = |v: i32, max: u32| v.clamp(0, max as i32) as u32;
-        let mut left = clamp(rect.left - origin.left, out_w);
-        let mut top = clamp(rect.top - origin.top, out_h);
-        let mut right = clamp(rect.right - origin.left, out_w);
-        let mut bottom = clamp(rect.bottom - origin.top, out_h);
-        if right <= left || bottom <= top {
-            (left, top, right, bottom) = (0, 0, out_w, out_h);
-        }
-        let (width, height) = (right - left, bottom - top);
-
-        let staging_desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut staging = None;
-        device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
-        let staging = staging.ok_or("no staging texture")?;
-        let region = D3D11_BOX { left, top, front: 0, right, bottom, back: 1 };
+        let region = crop(&desc, rect);
+        let staging = staging_texture(&device, region.right - region.left, region.bottom - region.top)?;
 
         // The first frame after DuplicateOutput is the current desktop image.
         // If it carries no present timestamp, a running game delivers a fresh
@@ -105,8 +76,50 @@ pub fn capture(monitor: HMONITOR, rect: RECT) -> Result<Shot, Box<dyn Error>> {
             }
         }
 
+        read_staging(&context, &staging, region.right - region.left, region.bottom - region.top)
+    }
+}
+
+/// Desktop-relative crop of `rect` on the output, clamped to it; the whole
+/// output when `rect` is empty or outside it.
+pub fn crop(desc: &DXGI_OUTPUT_DESC, rect: RECT) -> D3D11_BOX {
+    let origin = desc.DesktopCoordinates;
+    let out_w = (origin.right - origin.left) as u32;
+    let out_h = (origin.bottom - origin.top) as u32;
+    let clamp = |v: i32, max: u32| v.clamp(0, max as i32) as u32;
+    let mut left = clamp(rect.left - origin.left, out_w);
+    let mut top = clamp(rect.top - origin.top, out_h);
+    let mut right = clamp(rect.right - origin.left, out_w);
+    let mut bottom = clamp(rect.bottom - origin.top, out_h);
+    if right <= left || bottom <= top {
+        (left, top, right, bottom) = (0, 0, out_w, out_h);
+    }
+    D3D11_BOX { left, top, front: 0, right, bottom, back: 1 }
+}
+
+pub fn staging_texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D11Texture2D, Box<dyn Error>> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut staging = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
+    Ok(staging.ok_or("no staging texture")?)
+}
+
+/// Maps a BGRA staging texture and repacks it as 24-bit BGR.
+pub fn read_staging(context: &ID3D11DeviceContext, staging: &ID3D11Texture2D, width: u32, height: u32) -> Result<Shot, Box<dyn Error>> {
+    unsafe {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
         let mut bgr = Vec::with_capacity((width * height * 3) as usize);
         for y in 0..height as usize {
             let row = std::slice::from_raw_parts(
@@ -117,13 +130,12 @@ pub fn capture(monitor: HMONITOR, rect: RECT) -> Result<Shot, Box<dyn Error>> {
                 bgr.extend_from_slice(&px[..3]);
             }
         }
-        context.Unmap(&staging, 0);
-
+        context.Unmap(staging, 0);
         Ok(Shot { width, height, bgr })
     }
 }
 
-fn find_output(
+pub fn find_output(
     factory: &IDXGIFactory1,
     monitor: HMONITOR,
 ) -> Result<(IDXGIAdapter1, IDXGIOutput, DXGI_OUTPUT_DESC), Box<dyn Error>> {
