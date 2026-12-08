@@ -14,7 +14,7 @@ use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0
 use windows::Win32::Foundation::VARIANT_TRUE;
 use windows::core::{GUID, Interface};
 
-use crate::replay::{FPS, FRAME_DURATION, HNS, Packet, Shared};
+use crate::replay::{FPS, FRAME_DURATION, HNS, MAX_FPS, Packet, Shared};
 use crate::settings::Codec;
 
 pub struct VideoEncoder {
@@ -85,8 +85,8 @@ impl VideoEncoder {
             manager.ResetDevice(device, token)?;
             transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
 
-            // Bits per pixel per frame: about 15 Mb/s for 1080p60 in H.264,
-            // HEVC gets the same quality with ~40 % less.
+            // Bits per pixel per frame at the nominal FPS: about 15 Mb/s for
+            // 1080p60 in H.264, HEVC gets the same quality with ~40 % less.
             let bpp = if codec == Codec::Hevc { 0.07 } else { 0.12 };
             let bitrate = (size.0 as f64 * size.1 as f64 * FPS as f64 * bpp) as u32;
 
@@ -96,7 +96,8 @@ impl VideoEncoder {
                 set(api, &CODECAPI_AVEncCommonRateControlMode, uint(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32));
                 set(api, &CODECAPI_AVEncCommonMeanBitRate, uint(bitrate));
                 set(api, &CODECAPI_AVEncCommonMaxBitRate, uint(bitrate / 2 * 3));
-                set(api, &CODECAPI_AVEncMPVGOPSize, uint(FPS * 2));
+                // Upper bound only: keyframes are forced every 2 s of game time.
+                set(api, &CODECAPI_AVEncMPVGOPSize, uint(MAX_FPS * 2));
                 // No B-frames: one output per input, in order.
                 set(api, &CODECAPI_AVEncMPVDefaultBPictureCount, uint(0));
                 set(api, &CODECAPI_AVLowLatencyMode, boolean());

@@ -37,10 +37,18 @@ use crate::capture::{self, Shot};
 use crate::encoder::VideoEncoder;
 use crate::settings::{Audio, Codec, Settings};
 
+/// Nominal frame rate: sets the encoder's bits per frame.
 pub const FPS: u32 = 60;
+/// Frames are captured as the game presents them, at most this many per second.
+pub const MAX_FPS: u32 = 120;
 /// Media Foundation time unit: 100 ns.
 pub const HNS: i64 = 10_000_000;
 pub const FRAME_DURATION: i64 = HNS / FPS as i64;
+/// Shortest gap between two captures.
+const MIN_INTERVAL: i64 = HNS / MAX_FPS as i64;
+/// Longest wait for the game's next frame: bounds the delay of the foreground
+/// check, encoder events and screenshot requests.
+const PRESENT_WAIT_MS: u32 = 50;
 /// Bounds how far before the requested start a clip may begin.
 const KEYFRAME_EVERY: i64 = 2 * HNS;
 
@@ -291,13 +299,18 @@ impl Drop for Recorder {
 
 /// QueryPerformanceCounter in 100 ns units: the clock of WASAPI timestamps.
 pub fn now_hns() -> i64 {
+    let mut counter = 0;
+    let _ = unsafe { QueryPerformanceCounter(&mut counter) };
+    qpc_to_hns(counter)
+}
+
+/// QPC ticks to 100 ns units.
+fn qpc_to_hns(counter: i64) -> i64 {
     static FREQUENCY: LazyLock<i64> = LazyLock::new(|| {
         let mut frequency = 0;
         let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
         frequency
     });
-    let mut counter = 0;
-    let _ = unsafe { QueryPerformanceCounter(&mut counter) };
     (counter as i128 * HNS as i128 / *FREQUENCY as i128) as i64
 }
 
@@ -409,6 +422,8 @@ struct Pipeline {
     latest: ID3D11Texture2D,
     has_frame: bool,
     dirty: bool,
+    /// QPC time (100 ns) at which the game presented `latest`.
+    present: i64,
     duplication: IDXGIOutputDuplication,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -448,7 +463,7 @@ impl Pipeline {
 
             let video_device: ID3D11VideoDevice = device.cast()?;
             let video_context: ID3D11VideoContext = context.cast()?;
-            let rate = DXGI_RATIONAL { Numerator: FPS, Denominator: 1 };
+            let rate = DXGI_RATIONAL { Numerator: MAX_FPS, Denominator: 1 };
             let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: rate,
@@ -504,6 +519,7 @@ impl Pipeline {
                 latest,
                 has_frame: false,
                 dirty: false,
+                present: 0,
                 duplication,
                 device,
                 context,
@@ -516,11 +532,11 @@ impl Pipeline {
 
     fn run(&mut self, shared: &Shared, requests: &Receiver<ShotRequest>) -> Result<Exit, Box<dyn Error>> {
         shared.begin_video(self.size);
-        let mut tick = now_hns();
         let mut last_key = i64::MIN;
-        let mut next_game_check = tick;
+        let mut last_time = i64::MIN;
+        let mut next_capture = now_hns();
+        let mut next_game_check = next_capture;
         let mut away_since: Option<Instant> = None;
-        let mut unchanged_ticks = 0;
         loop {
             if shared.stopped() {
                 return Ok(Exit::Stop);
@@ -556,11 +572,11 @@ impl Pipeline {
                 continue;
             }
 
-            // After a second without any change, wait inside DXGI (woken by the
-            // next change) instead of polling 60 times per second.
-            let quiet = unchanged_ticks >= FPS;
-            let wait = if quiet { Duration::ZERO } else { Duration::from_nanos((tick - now).max(0) as u64 * 100) };
-            match requests.recv_timeout(wait) {
+            // At most MAX_FPS captures per second: a faster game is sampled,
+            // its newest frame taken once the interval is over. A frame still
+            // waiting for the encoder skips the wait.
+            let wait = if self.dirty { 0 } else { (next_capture - now).max(0) };
+            match requests.recv_timeout(Duration::from_nanos(wait as u64 * 100)) {
                 Ok(request) => {
                     self.serve(request);
                     continue;
@@ -569,18 +585,22 @@ impl Pipeline {
                 Err(RecvTimeoutError::Timeout) => {}
             }
 
+            // Woken by the game's next present; only polled briefly while a
+            // frame waits for the encoder.
+            if self.grab(if self.dirty { 1 } else { PRESENT_WAIT_MS })? {
+                next_capture = now_hns() + MIN_INTERVAL;
+            }
             self.encoder.poll(shared)?;
-            let changed = self.grab(if quiet { 50 } else { 0 })?;
-            unchanged_ticks = if changed { 0 } else { unchanged_ticks + 1 };
-            let now = now_hns();
-            // Fixed cadence; after a stall, restart it instead of bursting.
-            tick = if now - tick > FRAME_DURATION { now + FRAME_DURATION } else { tick + FRAME_DURATION };
             // Nothing changed on screen: nothing to encode. The previous frame
             // simply lasts longer in the file (variable frame rate).
             if self.dirty && self.encoder.ready() {
-                let time = shared.game_time(now);
+                // Stamped when the game showed it, not when it was picked up,
+                // so motion keeps its real pace. A frame presented during a
+                // pause would land before the previous one.
+                let time = shared.game_time(self.present).max(last_time.saturating_add(MIN_INTERVAL));
                 let key = time - last_key.max(self.encoder.last_key()) >= KEYFRAME_EVERY;
                 self.encode(time, key)?;
+                last_time = time;
                 if key {
                     last_key = time;
                 }
@@ -608,6 +628,8 @@ impl Pipeline {
                         self.context.CopyResource(&self.latest, &frame);
                         self.has_frame = true;
                         self.dirty = true;
+                        // Only a mouse move can leave it at 0 on the first frame.
+                        self.present = if info.LastPresentTime != 0 { qpc_to_hns(info.LastPresentTime) } else { now_hns() };
                     }
                     self.duplication.ReleaseFrame()?;
                     Ok(changed)
