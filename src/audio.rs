@@ -18,6 +18,9 @@ use crate::settings::Audio;
 const FRAME_BYTES: usize = AUDIO_CHANNELS as usize * 2;
 /// Timestamp mismatch tolerated before inserting or dropping samples.
 const SLACK: i64 = HNS / 50;
+/// The stream stays open this long outside games, so that coming back does
+/// not wait for the device (that wait was a hole in the sound).
+const KEEP_ALIVE: i64 = 30 * HNS;
 
 pub struct Device {
     pub id: String,
@@ -96,6 +99,14 @@ impl Timeline {
         self.start + (self.encoded + (self.pending.len() / FRAME_BYTES) as i64) * HNS / AUDIO_RATE as i64
     }
 
+    /// Restarts right after the newest packet kept by the replay.
+    fn resume(&mut self, start: i64) {
+        self.start = start;
+        self.encoded = 0;
+        self.pending.clear();
+        self.aac_frames = 0;
+    }
+
     fn silence(&mut self, duration: i64) {
         let frames = (duration * AUDIO_RATE as i64 / HNS) as usize;
         self.pending.resize(self.pending.len() + frames * FRAME_BYTES, 0);
@@ -141,10 +152,24 @@ fn session(source: &Audio, shared: &Shared) -> Result<(), Box<dyn Error>> {
         let start = shared.audio_end().filter(|&end| (now - end).abs() < 10 * HNS).unwrap_or(now);
         let mut timeline = Timeline { start, encoded: 0, pending: Vec::new(), aac_frames: 0 };
         let mut next_default_check = now_hns() + 2 * HNS;
+        let mut paused_total = shared.paused_total();
         let result = loop {
             thread::sleep(Duration::from_millis(40));
-            if shared.stopped() || !shared.recording() {
+            if shared.stopped() {
                 break Ok(());
+            }
+            if !shared.recording() {
+                if let Err(e) = discard(&capture) {
+                    break Err(e);
+                }
+                if shared.paused_for().is_some_and(|d| d >= KEEP_ALIVE) {
+                    break Ok(());
+                }
+                continue;
+            }
+            if shared.paused_total() != paused_total {
+                paused_total = shared.paused_total();
+                timeline.resume(shared.audio_end().unwrap_or_else(|| shared.game_time(now_hns())));
             }
             if let Err(e) = drain(&capture, shared, &mut timeline) {
                 break Err(e);
@@ -180,6 +205,20 @@ fn session(source: &Audio, shared: &Shared) -> Result<(), Box<dyn Error>> {
         };
         let _ = client.Stop();
         result
+    }
+}
+
+/// Drops what was captured outside games.
+unsafe fn discard(capture: &IAudioCaptureClient) -> Result<(), Box<dyn Error>> {
+    unsafe {
+        while capture.GetNextPacketSize()? > 0 {
+            let mut data = std::ptr::null_mut();
+            let mut frames = 0;
+            let mut flags = 0;
+            capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+            capture.ReleaseBuffer(frames)?;
+        }
+        Ok(())
     }
 }
 

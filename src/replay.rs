@@ -51,6 +51,10 @@ const MIN_INTERVAL: i64 = HNS / MAX_FPS as i64;
 const PRESENT_WAIT_MS: u32 = 50;
 /// Bounds how far before the requested start a clip may begin.
 const KEYFRAME_EVERY: i64 = 2 * HNS;
+/// How long the game must stay out of the foreground before the replay
+/// pauses. A shorter focus blip only freezes the picture: cutting it out of
+/// game time would make the clip jump.
+const AWAY_GRACE: i64 = HNS;
 
 /// One compressed access unit (video frame or AAC frame).
 #[derive(Clone)]
@@ -106,9 +110,21 @@ impl Shared {
     }
 
     fn pause(&self) {
+        self.pause_from(now_hns());
+    }
+
+    /// Pauses as of `since` (QPC, 100 ns), possibly in the past: the sound
+    /// recorded after it is dropped, as no frame was captured after it.
+    fn pause_from(&self, since: i64) {
         let mut clock = self.clock.lock().unwrap();
-        if clock.paused_since.is_none() {
-            clock.paused_since = Some(now_hns());
+        if clock.paused_since.is_some() {
+            return;
+        }
+        clock.paused_since = Some(since);
+        let cut = since - clock.paused_total;
+        let mut audio = self.audio.lock().unwrap();
+        while audio.packets.back().is_some_and(|p| p.time >= cut) {
+            audio.packets.pop_back();
         }
     }
 
@@ -117,6 +133,16 @@ impl Shared {
         if let Some(since) = clock.paused_since.take() {
             clock.paused_total += now_hns() - since;
         }
+    }
+
+    /// Time spent outside games so far: changes on every pause.
+    pub fn paused_total(&self) -> i64 {
+        self.clock.lock().unwrap().paused_total
+    }
+
+    /// How long the current pause has lasted, if any.
+    pub fn paused_for(&self) -> Option<i64> {
+        self.clock.lock().unwrap().paused_since.map(|since| now_hns() - since)
     }
 
     /// Game time of a QPC instant (100 ns) taken while recording.
@@ -172,7 +198,13 @@ impl Shared {
 
     pub fn push_audio(&self, packet: Packet) {
         let cutoff = packet.time - self.window.load(Ordering::Relaxed) - 2 * KEYFRAME_EVERY;
+        let clock = self.clock.lock().unwrap();
         let mut audio = self.audio.lock().unwrap();
+        // Sound encoded after the start of a pause.
+        if clock.paused_since.is_some_and(|since| packet.time >= since - clock.paused_total) {
+            return;
+        }
+        drop(clock);
         // A stream reopened after a pause may overlap the previous one by a few ms.
         if audio.packets.back().is_some_and(|last| packet.time < last.time + last.duration) {
             return;
@@ -536,7 +568,8 @@ impl Pipeline {
         let mut last_time = i64::MIN;
         let mut next_capture = now_hns();
         let mut next_game_check = next_capture;
-        let mut away_since: Option<Instant> = None;
+        // QPC instant the game left the foreground.
+        let mut away_since: Option<i64> = None;
         loop {
             if shared.stopped() {
                 return Ok(Exit::Stop);
@@ -551,8 +584,10 @@ impl Pipeline {
                     }
                     Some(_) => return Ok(Exit::Reopen),
                     None => {
-                        shared.pause();
-                        away_since.get_or_insert_with(Instant::now);
+                        let since = *away_since.get_or_insert(now);
+                        if now - since >= AWAY_GRACE {
+                            shared.pause_from(since);
+                        }
                     }
                 }
             }
@@ -560,7 +595,7 @@ impl Pipeline {
             if let Some(since) = away_since {
                 // Out of the game: record nothing, only deliver what the
                 // encoder still holds.
-                if since.elapsed() >= KEEP_ALIVE {
+                if now - since >= KEEP_ALIVE.as_nanos() as i64 / 100 {
                     return Ok(Exit::Reopen);
                 }
                 self.encoder.poll(shared)?;
